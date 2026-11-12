@@ -21,6 +21,12 @@ Outputs go to code/results/baseline/ (results.json, confusion matrix, misclassif
 MODEL_NAME = "distilbert-base-uncased"   # pre-trained encoder from the Hugging Face Hub
 MAX_LENGTH = 64                          # max sub-word tokens; EDA: 99th pct = 52 words
 
+# --- Partial freezing (which encoder parts are trained) ---
+PARTIAL_FREEZE = False                   # False -> full fine-tuning (all 67M params trained)
+                                         # True  -> freeze embeddings + lower layers, train only the top ones
+NUM_TRAINABLE_LAYERS = 2                 # used when PARTIAL_FREEZE=True: top Transformer layers left trainable
+                                         # (DistilBERT has 6; 2 -> layers 5-6 + head, 0 -> head only)
+
 # --- Optimisation ---
 BATCH_SIZE = 32                          # training batch size
 EVAL_BATCH_SIZE = 128                    # batch size for validation / test prediction
@@ -105,6 +111,8 @@ def resolve_run_dir():
     """Output folder for this run: OUTPUT_DIR/RUN_NAME. Never overwrites an earlier run:
     if the folder already exists, a suffix _2, _3, ... is added."""
     name = RUN_NAME or f"{len(SEEDS)}seed{'s' if len(SEEDS) > 1 else ''}_{NUM_EPOCHS}epoch{'s' if NUM_EPOCHS > 1 else ''}"
+    if not RUN_NAME and PARTIAL_FREEZE:
+        name += f"_top{NUM_TRAINABLE_LAYERS}layers"
     base = (SCRIPT_DIR / OUTPUT_DIR / name).resolve()
     path, i = base, 2
     while path.exists():
@@ -310,14 +318,38 @@ def train_eval_subset(train_df):
             .reset_index(drop=True))
 
 
+def apply_partial_freeze(model):
+    """Freeze the embeddings and the lower Transformer layers so only the top
+    NUM_TRAINABLE_LAYERS layers and the classification head are updated.
+    Lower layers hold general language knowledge from pre-training; the top layers are
+    the most task-specific, so they are the ones worth adapting to emotions."""
+    base = model.base_model                       # the encoder without the classification head
+    layers = (base.transformer.layer if hasattr(base, "transformer")   # DistilBERT
+              else base.encoder.layer)                                 # BERT / RoBERTa
+    n_layers = len(layers)
+    if not 0 <= NUM_TRAINABLE_LAYERS <= n_layers:
+        raise ValueError(f"NUM_TRAINABLE_LAYERS must be between 0 and {n_layers}")
+
+    for p in base.embeddings.parameters():
+        p.requires_grad = False
+    for layer in layers[: n_layers - NUM_TRAINABLE_LAYERS]:
+        for p in layer.parameters():
+            p.requires_grad = False
+    n_frozen = n_layers - NUM_TRAINABLE_LAYERS
+    frozen = "embeddings" + (f" + layers 1-{n_frozen}" if n_frozen else "")
+    print(f"  partial freeze: {frozen} frozen, top {NUM_TRAINABLE_LAYERS} layer(s) + head trained")
+
+
 def build_optimizer(model, num_training_steps):
     """AdamW (no weight decay on bias / LayerNorm, the usual BERT recipe) with a
-    linear warm-up followed by linear decay to zero."""
+    linear warm-up followed by linear decay to zero. Frozen parameters are left out,
+    which also saves the optimizer memory they would otherwise need."""
     no_decay = ("bias", "LayerNorm.weight")
+    trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     groups = [
-        {"params": [p for n, p in model.named_parameters() if not any(nd in n for nd in no_decay)],
+        {"params": [p for n, p in trainable if not any(nd in n for nd in no_decay)],
          "weight_decay": WEIGHT_DECAY},
-        {"params": [p for n, p in model.named_parameters() if any(nd in n for nd in no_decay)],
+        {"params": [p for n, p in trainable if any(nd in n for nd in no_decay)],
          "weight_decay": 0.0},
     ]
     optimizer = torch.optim.AdamW(groups, lr=LEARNING_RATE)
@@ -336,7 +368,11 @@ def train_one_seed(seed, train_df, val_df, test_df, tokenizer, device):
         MODEL_NAME, num_labels=NUM_LABELS,
         id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)},
     ).to(device)
+    if PARTIAL_FREEZE:
+        apply_partial_freeze(model)
     n_params = sum(p.numel() for p in model.parameters())
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"  parameters: {n_params:,} total, {n_trainable:,} trainable ({n_trainable / n_params:.1%})")
 
     train_loader = make_loader(train_df, tokenizer, BATCH_SIZE, shuffle=True, seed=seed)
     val_loader = make_loader(val_df, tokenizer, EVAL_BATCH_SIZE, shuffle=False)
@@ -404,6 +440,7 @@ def train_one_seed(seed, train_df, val_df, test_df, tokenizer, device):
         "best_epoch": best_epoch,
         "train_time_s": round(train_time, 1),
         "n_parameters": int(n_params),
+        "n_trainable_parameters": int(n_trainable),
         "history": history,
         "val": compute_metrics(val_df["label"], val_pred),
         "val_macro_f1_95ci": bootstrap_macro_f1_ci(val_df["label"], val_pred),
@@ -530,6 +567,7 @@ def main():
     report["encoder_summary_val"] = summarise_runs([r["val"] for r in runs])
     report["compute"] = {
         "n_parameters": runs[0]["n_parameters"],
+        "n_trainable_parameters": runs[0]["n_trainable_parameters"],
         "train_time_s_per_seed": [r["train_time_s"] for r in runs],
         "mean_train_time_s": float(np.mean([r["train_time_s"] for r in runs])),
     }
@@ -552,7 +590,8 @@ def main():
     print_summary(report["encoder_summary_val"], report.get("tfidf_reference"), "val")
     if EVALUATE_ON_TEST:
         print_summary(report["encoder_summary_test"], report.get("tfidf_reference"), "test")
-    print(f"\nParameters: {report['compute']['n_parameters']:,}  |  "
+    print(f"\nParameters: {report['compute']['n_parameters']:,} "
+          f"({report['compute']['n_trainable_parameters']:,} trainable)  |  "
           f"mean training time per seed: {report['compute']['mean_train_time_s']:.0f}s on {device}")
     print(f"Saved results to {OUT_PATH}")
 
