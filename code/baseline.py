@@ -56,6 +56,12 @@ RUN_NAME = ""                            # sub-folder name, e.g. "full_3seeds_3e
 DEVICE = "auto"                          # "auto" -> mps / cuda / cpu
 LOG_EVERY = 100                          # print training loss every N steps
 
+# --- Overfitting diagnostics ---
+TRACK_OVERFITTING = True                 # each epoch: val loss + train metrics in eval mode + learning curves
+TRAIN_EVAL_SIZE = 2000                   # stratified train subset scored each epoch (same size as val);
+                                         # None -> score the full training set (slower)
+TRAIN_EVAL_SEED = 0                      # fixed, so every epoch/seed scores the same train subset
+
 # Snapshot of every setting above, saved with the results for reproducibility
 CONFIG = {k: v for k, v in dict(globals()).items() if k.isupper()}
 
@@ -271,15 +277,37 @@ def run_tfidf_reference(train_df, val_df, test_df):
 # 7. Encoder fine-tuning and evaluation
 # =============================================================================
 @torch.no_grad()
-def predict(model, loader, device):
-    """Return predicted label ids for every example in the loader."""
+def evaluate(model, loader, device):
+    """Score a loader in eval mode (dropout off). Returns (predicted label ids, mean loss).
+    The loss is always plain unweighted cross-entropy, even if training later uses a
+    modified loss, so loss curves stay comparable across experiments."""
     model.eval()
-    preds = []
+    eval_loss_fn = torch.nn.CrossEntropyLoss(reduction="sum")
+    preds, total_loss, n = [], 0.0, 0
     for batch in loader:
         batch = {k: v.to(device) for k, v in batch.items()}
-        batch.pop("labels")
-        preds.append(model(**batch).logits.argmax(dim=-1).cpu())
-    return torch.cat(preds).numpy()
+        labels = batch.pop("labels")
+        logits = model(**batch).logits
+        total_loss += eval_loss_fn(logits, labels).item()
+        n += labels.size(0)
+        preds.append(logits.argmax(dim=-1).cpu())
+    return torch.cat(preds).numpy(), total_loss / n
+
+
+def predict(model, loader, device):
+    """Return predicted label ids for every example in the loader."""
+    return evaluate(model, loader, device)[0]
+
+
+def train_eval_subset(train_df):
+    """Fixed, stratified subset of the training data, scored each epoch in eval mode so that
+    train and validation metrics are measured the same way (the overfitting gap)."""
+    if TRAIN_EVAL_SIZE is None or TRAIN_EVAL_SIZE >= len(train_df):
+        return train_df
+    frac = TRAIN_EVAL_SIZE / len(train_df)
+    return (train_df.groupby("label", group_keys=False)
+            .apply(lambda g: g.sample(frac=frac, random_state=TRAIN_EVAL_SEED))
+            .reset_index(drop=True))
 
 
 def build_optimizer(model, num_training_steps):
@@ -312,6 +340,9 @@ def train_one_seed(seed, train_df, val_df, test_df, tokenizer, device):
 
     train_loader = make_loader(train_df, tokenizer, BATCH_SIZE, shuffle=True, seed=seed)
     val_loader = make_loader(val_df, tokenizer, EVAL_BATCH_SIZE, shuffle=False)
+    if TRACK_OVERFITTING:
+        train_eval_df = train_eval_subset(train_df)
+        train_eval_loader = make_loader(train_eval_df, tokenizer, EVAL_BATCH_SIZE, shuffle=False)
     optimizer, scheduler = build_optimizer(model, len(train_loader) * NUM_EPOCHS)
 
     # Plain (unweighted) cross-entropy. Kept explicit so refinements such as class
@@ -340,11 +371,26 @@ def train_one_seed(seed, train_df, val_df, test_df, tokenizer, device):
                 print(f"  epoch {epoch} step {step}/{len(train_loader)}  loss {running / step:.4f}")
 
         # --- validation pass: keep the epoch with the best macro-F1 ---
-        val_metrics = compute_metrics(val_df["label"], predict(model, val_loader, device))
-        history.append({"epoch": epoch, "train_loss": running / len(train_loader),
-                        "val_macro_f1": val_metrics["macro_f1"], "val_accuracy": val_metrics["accuracy"]})
-        print(f"  epoch {epoch} done: train loss {running / len(train_loader):.4f}  "
+        val_pred_epoch, val_loss = evaluate(model, val_loader, device)
+        val_metrics = compute_metrics(val_df["label"], val_pred_epoch)
+        record = {"epoch": epoch, "train_loss": running / len(train_loader),  # running avg, dropout on
+                  "val_loss": val_loss,
+                  "val_macro_f1": val_metrics["macro_f1"], "val_accuracy": val_metrics["accuracy"]}
+        print(f"  epoch {epoch} done: train loss {record['train_loss']:.4f}  val loss {val_loss:.4f}  "
               f"val macro-F1 {val_metrics['macro_f1']:.4f}  val acc {val_metrics['accuracy']:.4f}")
+
+        # --- overfitting check: score the train subset exactly like validation ---
+        if TRACK_OVERFITTING:
+            tr_pred, tr_loss = evaluate(model, train_eval_loader, device)
+            tr_metrics = compute_metrics(train_eval_df["label"], tr_pred)
+            record.update({"train_eval_loss": tr_loss,
+                           "train_eval_macro_f1": tr_metrics["macro_f1"],
+                           "train_eval_accuracy": tr_metrics["accuracy"],
+                           "gap_macro_f1": tr_metrics["macro_f1"] - val_metrics["macro_f1"],
+                           "gap_loss": val_loss - tr_loss})
+            print(f"           train(eval) loss {tr_loss:.4f}  train(eval) macro-F1 {tr_metrics['macro_f1']:.4f}  "
+                  f"| gap F1 {record['gap_macro_f1']:+.4f}  gap loss {record['gap_loss']:+.4f}")
+        history.append(record)
         if val_metrics["macro_f1"] > best_f1:
             best_f1, best_epoch = val_metrics["macro_f1"], epoch
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -396,6 +442,32 @@ def plot_confusion(y_true, y_pred, title, path):
             ax.text(j, i, f"{cm[i, j]:.2f}", ha="center", va="center",
                     color="white" if cm[i, j] > 0.5 else "black", fontsize=9)
     fig.colorbar(im, ax=ax, fraction=0.046)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_learning_curves(runs, path):
+    """Train (eval mode) vs validation loss and macro-F1 per epoch, one colour per seed.
+    Overfitting shows as validation loss rising / val F1 falling while train keeps improving."""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+    colors = plt.cm.tab10.colors
+    for i, r in enumerate(runs):
+        h = r["history"]
+        ep = [x["epoch"] for x in h]
+        c = colors[i % len(colors)]
+        axes[0].plot(ep, [x["train_eval_loss"] for x in h], "-o", color=c, label=f"train, seed {r['seed']}")
+        axes[0].plot(ep, [x["val_loss"] for x in h], "--s", color=c, label=f"val, seed {r['seed']}")
+        axes[1].plot(ep, [x["train_eval_macro_f1"] for x in h], "-o", color=c, label=f"train, seed {r['seed']}")
+        axes[1].plot(ep, [x["val_macro_f1"] for x in h], "--s", color=c, label=f"val, seed {r['seed']}")
+        axes[1].axvline(r["best_epoch"], color=c, alpha=0.3, lw=1)  # epoch kept by model selection
+    axes[0].set_title("Loss (cross-entropy, eval mode)")
+    axes[1].set_title("Macro-F1 (faint line = best epoch)")
+    for ax in axes:
+        ax.set_xlabel("Epoch")
+        ax.set_xticks(range(1, NUM_EPOCHS + 1))
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
