@@ -1,9 +1,12 @@
 """
-Baseline: standard fine-tuning of a pre-trained encoder for tweet emotion classification.
+Baseline: partially frozen fine-tuning of a pre-trained encoder for tweet emotion classification.
 
 Dataset: dair-ai/emotion (6 labels: sadness, joy, love, anger, fear, surprise).
 Recipe : pre-trained encoder + linear classification head, plain cross-entropy loss,
          AdamW with linear warm-up/decay, trained for a fixed number of epochs.
+         Compute-efficient setting: embeddings and lower Transformer layers are frozen, only the
+         top NUM_TRAINABLE_LAYERS layers + head are trained (~22% of parameters for 2 layers).
+         Full fine-tuning (PARTIAL_FREEZE=False) is kept as an upper-bound reference.
          The best epoch is selected on validation macro-F1 (test is never used for selection).
 Repeats: the whole run is repeated over several random seeds; results are reported as mean ± std.
 Extra  : an optional TF-IDF + logistic regression reference, to show what the encoder adds.
@@ -22,7 +25,7 @@ MODEL_NAME = "distilbert-base-uncased"   # pre-trained encoder from the Hugging 
 MAX_LENGTH = 64                          # max sub-word tokens; EDA: 99th pct = 52 words
 
 # --- Partial freezing (which encoder parts are trained) ---
-PARTIAL_FREEZE = False                   # False -> full fine-tuning (all 67M params trained)
+PARTIAL_FREEZE = True                   # False -> full fine-tuning (all 67M params trained)
                                          # True  -> freeze embeddings + lower layers, train only the top ones
 NUM_TRAINABLE_LAYERS = 2                 # used when PARTIAL_FREEZE=True: top Transformer layers left trainable
                                          # (DistilBERT has 6; 2 -> layers 5-6 + head, 0 -> head only)
@@ -30,9 +33,9 @@ NUM_TRAINABLE_LAYERS = 2                 # used when PARTIAL_FREEZE=True: top Tr
 # --- Optimisation ---
 BATCH_SIZE = 32                          # training batch size
 EVAL_BATCH_SIZE = 128                    # batch size for validation / test prediction
-LEARNING_RATE = 2e-5                     # standard fine-tuning LR for BERT-style encoders
+LEARNING_RATE = 5e-5                     # standard fine-tuning LR for BERT-style encoders
 WEIGHT_DECAY = 0.01                      # AdamW weight decay (not applied to bias / LayerNorm)
-NUM_EPOCHS = 3                           # fixed epoch budget; best epoch picked on validation
+NUM_EPOCHS = 5                           # fixed epoch budget; best epoch picked on validation
 #NUM_EPOCHS = 1
 WARMUP_RATIO = 0.1                       # fraction of total steps used for linear LR warm-up
 MAX_GRAD_NORM = 1.0                      # gradient clipping threshold
@@ -113,6 +116,8 @@ def resolve_run_dir():
     name = RUN_NAME or f"{len(SEEDS)}seed{'s' if len(SEEDS) > 1 else ''}_{NUM_EPOCHS}epoch{'s' if NUM_EPOCHS > 1 else ''}"
     if not RUN_NAME and PARTIAL_FREEZE:
         name += f"_top{NUM_TRAINABLE_LAYERS}layers"
+    if not RUN_NAME:
+        name += f"_lr{LEARNING_RATE:g}"
     base = (SCRIPT_DIR / OUTPUT_DIR / name).resolve()
     path, i = base, 2
     while path.exists():
@@ -579,6 +584,8 @@ def main():
                    f"{MODEL_NAME} - validation (pooled over {len(SEEDS)} seeds)",
                    OUT_PATH / "confusion_matrix_val.png")
     save_errors(val_df, val_preds[0], OUT_PATH / f"errors_val_seed{SEEDS[0]}.csv")
+    if TRACK_OVERFITTING:
+        plot_learning_curves(runs, OUT_PATH / "learning_curves.png")
     if EVALUATE_ON_TEST:
         plot_confusion(np.tile(test_df["label"].values, len(SEEDS)), np.concatenate(test_preds),
                        f"{MODEL_NAME} - test (pooled over {len(SEEDS)} seeds)",
