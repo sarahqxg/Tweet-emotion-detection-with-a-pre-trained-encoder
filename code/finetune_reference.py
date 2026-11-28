@@ -52,7 +52,7 @@ BOOTSTRAP_SEED = 0                       # seed for the bootstrap resampling
 # --- Data handling ---
 REMOVE_SPLIT_OVERLAP = True              # leakage filter (see common.load_splits): test intact,
                                          # overlaps dropped from train/val
-EVALUATE_ON_TEST = True                  # final one-shot test run (set 28 Nov 2026)
+EVALUATE_ON_TEST = False                 # final one-shot test run (set 28 Nov 2026)
 
 # --- TF-IDF + logistic regression reference ---
 RUN_TFIDF_REFERENCE = True

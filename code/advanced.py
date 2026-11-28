@@ -50,7 +50,7 @@ LOSS_VARIANTS = {"A4": "weighted", "A5": "smooth", "A6": "weighted+smooth"}
 COMPLEXITY = {"A1": 1, "A2": 1, "A3": 2, "A4": 3, "A5": 3, "A6": 4}   # number of refinements
 LONG_TWEET_TOKENS = 20                # heat-map examples are drawn from tweets longer than this
 N_HEATMAP_EXAMPLES = 4                # per group (correct / misclassified)
-EVALUATE_ON_TEST = True               # final one-shot evaluation (set 28 Nov 2026)
+EVALUATE_ON_TEST = False                # final one-shot evaluation (set 28 Nov 2026)
 OUTPUT_DIR = "results/advanced"
 DEVICE = "auto"
 

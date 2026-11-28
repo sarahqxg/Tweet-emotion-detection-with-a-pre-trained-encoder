@@ -46,7 +46,7 @@ BOOTSTRAP_SEED = 0
 
 # --- Data handling ---
 REMOVE_SPLIT_OVERLAP = True              # test intact; overlaps dropped from train/val (common.load_splits)
-EVALUATE_ON_TEST = True                  # final one-shot test run (set 28 Nov 2026)
+EVALUATE_ON_TEST = False                 # final one-shot test run (set 28 Nov 2026), before that never use test for development
 
 # --- Diagnostics ---
 RUN_LAYER_PROBE = True                   # same LR pipeline (C tuned on val) on each of the 7 layers

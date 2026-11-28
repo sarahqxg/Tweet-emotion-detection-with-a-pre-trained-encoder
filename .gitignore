@@ -8,3 +8,7 @@ __pycache__/
 code/results/cache/
 code/results/advanced/runs/
 code/results/**/train*.log
+
+# Report and write-ups (kept local, not in the repository)
+report/
+docu/
