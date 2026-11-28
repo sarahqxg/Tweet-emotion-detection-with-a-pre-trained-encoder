@@ -45,7 +45,7 @@ ARCHS = {                             # name -> (pooling, layers)
 LOSS_VARIANTS = {"A4": "weighted", "A5": "smooth", "A6": "weighted+smooth"}
 LONG_TWEET_TOKENS = 20                # heat-map examples are drawn from tweets longer than this
 N_HEATMAP_EXAMPLES = 4                # per group (correct / misclassified)
-EVALUATE_ON_TEST = False              # final one-shot evaluation only
+EVALUATE_ON_TEST = True               # final one-shot evaluation (set 28 Nov 2026)
 OUTPUT_DIR = "results/advanced"
 DEVICE = "auto"
 
@@ -620,7 +620,7 @@ def analyse(results, best_arch, base, device, compute):
 
     report["compute"] = {**compute, "hardware": {"device": str(device), **common.hardware_info()}}
     if EVALUATE_ON_TEST:
-        report["test"] = evaluate_test(results, [final, "B1"], base, device)
+        report["test"] = evaluate_test(results, list(results), base, device)
     with open(OUT / "results.json", "w") as f:
         json.dump(report, f, indent=2, default=str)
 
@@ -643,9 +643,11 @@ def analyse(results, best_arch, base, device, compute):
 
 
 def evaluate_test(results, names, base, device):
-    """One-shot test evaluation of the given variants (every seed of the selected grid point)."""
+    """One-shot test evaluation of the given variants (every seed of the selected grid point).
+    Model selection is already finished on validation; nothing here feeds back into it."""
     y = base["dfs"]["test"]["label"].values
-    out = {}
+    content_len = np.minimum(bl.token_lengths(base["dfs"]["test"]["text"], base["tokenizer"]), bl.MAX_LENGTH) - 2
+    out, P = {}, {}
     for k in names:
         preds = []
         for r in results[k]["runs"]:
@@ -653,10 +655,21 @@ def evaluate_test(results, names, base, device):
             model = Head(spec["pooling"], spec["layer_ids"], base["mu"], base["sd"]).to(device)
             model.load_state_dict(torch.load(r["state_path"]))
             preds.append(predict(model, feeders_for(dict(spec), base, device)["test"]))
+        P[k] = preds
         out[k] = {"summary": common.summarise_runs([compute_metrics(y, p) for p in preds]),
-                  "seed_avg_ci": seed_avg_bootstrap(y, preds)["ci"]}
-        common.plot_confusion(np.tile(y, len(preds)), np.concatenate(preds), f"{k} (test)",
+                  "seed_avg_ci": seed_avg_bootstrap(y, preds)["ci"],
+                  "recall": {c: float(np.mean([recall_score(y, p, labels=[i], average="macro", zero_division=0)
+                                               for p in preds])) for i, c in enumerate(LABELS)},
+                  "length_buckets": length_buckets(y, preds, content_len)}
+        common.plot_confusion(np.tile(y, len(preds)), np.concatenate(preds), f"{k} (test, pooled over seeds)",
                               OUT / f"confusion_matrix_test_{k}.png")
+        np.save(OUT / f"test_preds_{k}.npy", np.stack(preds))
+    pairs = [(k, "B1") for k in names if k != "B1"] + [("A3", "A1"), ("A3", "A2"), ("A1", "A2"),
+                                                       ("A4", "A3"), ("A5", "A3")]
+    out["paired_comparisons"] = {f"{a}-{b}": seed_avg_bootstrap(y, P[a], P[b])
+                                 for a, b in pairs if a in P and b in P}
+    out["H1_length_interaction"] = {f"{a}_vs_{b}": length_interaction(y, P[a], P[b], content_len)
+                                    for a, b in (("A1", "B1"), ("A3", "A2")) if a in P and b in P}
     return out
 
 

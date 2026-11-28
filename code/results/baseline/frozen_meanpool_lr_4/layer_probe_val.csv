@@ -1,0 +1,8 @@
+layer,name,scaling,best_C,val_macro_f1
+0,embeddings,l2,10.0,0.6967
+1,layer 1,l2,100.0,0.6819
+2,layer 2,l2,100.0,0.649
+3,layer 3,l2,100.0,0.6153
+4,layer 4,l2,1000.0,0.6059
+5,layer 5,l2,100.0,0.5998
+6,layer 6,l2,100.0,0.5977

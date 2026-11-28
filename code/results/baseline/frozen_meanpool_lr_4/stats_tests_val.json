@@ -1,0 +1,69 @@
+{
+  "length_trend": {
+    "log_length": {
+      "coef": -0.8504,
+      "odds_ratio": 0.4273,
+      "or_95ci": [
+        0.3604,
+        0.5065
+      ],
+      "p_value": 1.2094465616826997e-22
+    }
+  },
+  "negation_spec_words": {
+    "error_rate_with_negation_pct": 40.9,
+    "error_rate_without_negation_pct": 30.4,
+    "n_with_negation": 462,
+    "n_without_negation": 1530,
+    "chi2": 17.324,
+    "chi2_p_value": 3.151606377072799e-05,
+    "logit_negation_plus_length": {
+      "negation": {
+        "coef": -0.1157,
+        "odds_ratio": 0.8908,
+        "or_95ci": [
+          0.7081,
+          1.1205
+        ],
+        "p_value": 0.3229894942900816
+      },
+      "log_length": {
+        "coef": -0.8236,
+        "odds_ratio": 0.4389,
+        "or_95ci": [
+          0.3673,
+          0.5244
+        ],
+        "p_value": 1.2865671121060392e-19
+      }
+    }
+  },
+  "negation_with_apostrophe_free_contractions": {
+    "error_rate_with_negation_pct": 40.0,
+    "error_rate_without_negation_pct": 29.8,
+    "n_with_negation": 593,
+    "n_without_negation": 1399,
+    "chi2": 19.034,
+    "chi2_p_value": 1.2841875024507297e-05,
+    "logit_negation_plus_length": {
+      "negation": {
+        "coef": -0.1048,
+        "odds_ratio": 0.9005,
+        "or_95ci": [
+          0.726,
+          1.1169
+        ],
+        "p_value": 0.34013913238905824
+      },
+      "log_length": {
+        "coef": -0.8224,
+        "odds_ratio": 0.4394,
+        "or_95ci": [
+          0.3672,
+          0.5258
+        ],
+        "p_value": 2.7257239189099095e-19
+      }
+    }
+  }
+}
