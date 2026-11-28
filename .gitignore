@@ -5,3 +5,6 @@
 CLAUDE.md
 __pycache__/
 .vscode/
+code/results/cache/
+code/results/advanced/runs/
+code/results/**/train*.log

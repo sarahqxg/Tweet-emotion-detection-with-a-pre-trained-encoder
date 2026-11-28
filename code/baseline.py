@@ -1,606 +1,648 @@
 """
-Baseline: partially frozen fine-tuning of a pre-trained encoder for tweet emotion classification.
+Baseline: frozen DistilBERT + masked mean pooling + logistic regression.
 
 Dataset: dair-ai/emotion (6 labels: sadness, joy, love, anger, fear, surprise).
-Recipe : pre-trained encoder + linear classification head, plain cross-entropy loss,
-         AdamW with linear warm-up/decay, trained for a fixed number of epochs.
-         Compute-efficient setting: embeddings and lower Transformer layers are frozen, only the
-         top NUM_TRAINABLE_LAYERS layers + head are trained (~22% of parameters for 2 layers).
-         Full fine-tuning (PARTIAL_FREEZE=False) is kept as an upper-bound reference.
-         The best epoch is selected on validation macro-F1 (test is never used for selection).
-Repeats: the whole run is repeated over several random seeds; results are reported as mean ± std.
-Extra  : an optional TF-IDF + logistic regression reference, to show what the encoder adds.
+Recipe : distilbert-base-uncased is used as a fixed feature extractor (no parameter is trained).
+         Each tweet is encoded once; the hidden states of all 7 layers (embedding output + 6
+         Transformer layers) are mean-pooled over real tokens (attention mask, padding excluded)
+         and cached to disk. The baseline classifier is StandardScaler + multinomial logistic
+         regression on the LAST layer; C is tuned on validation macro-F1.
+         The other layers are used by a layer-probe diagnostic.
+Uncert.: LR on frozen features is deterministic, so uncertainty is a 95% bootstrap CI over the
+         evaluation set. The multi-seed loop lives in finetune_reference.py (trainable models).
+Refs   : TF-IDF + logistic regression (below) and full fine-tuning (finetune_reference.py).
+Test   : used only when EVALUATE_ON_TEST = True (final run). All diagnostics run on validation.
 
 Run from the project root:
     ~/anaconda3/bin/python code/baseline.py
-Outputs go to code/results/baseline/ (results.json, confusion matrix, misclassified examples).
+Outputs go to code/results/baseline/<RUN_NAME>/; feature cache to code/results/cache/.
 """
 
 # =============================================================================
-# 0. Hyperparameters and settings  (all tunable values live here)
+# 0. Settings  (all tunable values live here)
 # =============================================================================
 
-# --- Encoder model ---
-MODEL_NAME = "distilbert-base-uncased"   # pre-trained encoder from the Hugging Face Hub
-MAX_LENGTH = 64                          # max sub-word tokens; EDA: 99th pct = 52 words
+# --- Encoder (frozen) ---
+MODEL_NAME = "distilbert-base-uncased"
+MAX_LENGTH = 64                          # sub-word tokens incl. [CLS]/[SEP]; % truncated is printed
+EXTRACT_BATCH_SIZE = 64                  # batch size for the (no-grad) feature extraction
+BASELINE_LAYER = -1                      # hidden state used by the baseline (-1 = last layer)
 
-# --- Partial freezing (which encoder parts are trained) ---
-PARTIAL_FREEZE = True                   # False -> full fine-tuning (all 67M params trained)
-                                         # True  -> freeze embeddings + lower layers, train only the top ones
-NUM_TRAINABLE_LAYERS = 2                 # used when PARTIAL_FREEZE=True: top Transformer layers left trainable
-                                         # (DistilBERT has 6; 2 -> layers 5-6 + head, 0 -> head only)
+# --- Logistic regression (classifier-only tuning; the feature design above stays fixed) ---
+C_GRID = [0.001, 0.01, 0.1, 1, 10]       # coarse grid for C, tuned on val macro-F1
+                                         # (0.001 added: layer 0's best C was at the old lower edge)
+MAX_EDGE_EXTENSIONS = 3                  # if the best C is at a grid edge, extend by x10 up to this often
+FINE_C_FACTORS = [0.3, 0.5, 2, 3]        # fine stage: best coarse C times these factors
+SCALINGS = ["standard", "none", "l2"]    # standard = per-dim z-score (fit on train); none = raw;
+                                         # l2 = each row scaled to unit norm (stateless)
+DEFAULT_SCALING, DEFAULT_C = "standard", 0.1   # previous baseline config, for the paired comparison
+LOGREG_MAX_ITER = 2000
+LOGREG_RETRY_MAX_ITER = 10000            # refit once with this if lbfgs did not converge
+LOGREG_RANDOM_STATE = 0                  # lbfgs is deterministic; fixed anyway for completeness
 
-# --- Optimisation ---
-BATCH_SIZE = 32                          # training batch size
-EVAL_BATCH_SIZE = 128                    # batch size for validation / test prediction
-LEARNING_RATE = 5e-5                     # standard fine-tuning LR for BERT-style encoders
-WEIGHT_DECAY = 0.01                      # AdamW weight decay (not applied to bias / LayerNorm)
-NUM_EPOCHS = 5                           # fixed epoch budget; best epoch picked on validation
-#NUM_EPOCHS = 1
-WARMUP_RATIO = 0.1                       # fraction of total steps used for linear LR warm-up
-MAX_GRAD_NORM = 1.0                      # gradient clipping threshold
-
-# --- Repeated runs (uncertainty) ---
-SEEDS = [42, 43, 44]                     # one full training run per seed
-#SEEDS = [42]                             # single run with fixed seed
-BOOTSTRAP_SAMPLES = 1000                 # resamples for the 95% CI on macro-F1
-BOOTSTRAP_SEED = 0                       # seed for the bootstrap resampling
+# --- Uncertainty ---
+BOOTSTRAP_SAMPLES = 1000
+BOOTSTRAP_SEED = 0
 
 # --- Data handling ---
-REMOVE_SPLIT_OVERLAP = True              # drop val/test texts that also appear in earlier splits (leakage)
-EVALUATE_ON_TEST = False                 # keep False during development; set True only for the final run
+REMOVE_SPLIT_OVERLAP = True              # test intact; overlaps dropped from train/val (common.load_splits)
+EVALUATE_ON_TEST = False                 # keep False during development; True only for the final run
 
-# --- TF-IDF + logistic regression reference ---
+# --- Diagnostics ---
+RUN_LAYER_PROBE = True                   # same LR pipeline (C tuned on val) on each of the 7 layers
+LENGTH_BUCKETS = [(0, 10), (11, 20), (21, 30), (31, None)]   # sub-word tokens, excl. [CLS]/[SEP]
+NEGATION_WORDS = ["not", "no", "never", "but"]                # plus any token containing "n't"
+# The dataset has apostrophes stripped ("didnt"), so these forms are counted as well:
+NEGATION_CONTRACTIONS = ["dont", "didnt", "doesnt", "cant", "couldnt", "wont", "wouldnt", "isnt",
+                         "wasnt", "arent", "werent", "shouldnt", "havent", "hasnt", "hadnt", "aint"]
+
+# --- TF-IDF + logistic regression reference (fixed C, not tuned) ---
 RUN_TFIDF_REFERENCE = True
-TFIDF_NGRAM_RANGE = (1, 2)               # unigrams + bigrams
-TFIDF_MIN_DF = 2                         # ignore terms seen in fewer than 2 training texts
-LOGREG_C = 1.0                           # inverse regularisation strength
-LOGREG_MAX_ITER = 2000
+TFIDF_NGRAM_RANGE = (1, 2)
+TFIDF_MIN_DF = 2
+TFIDF_LOGREG_C = 1.0
 
-# --- Paths, device and logging ---
+# --- Paths and device ---
 DATA_DIR = "../dataset"                  # relative to this script
-OUTPUT_DIR = "results/baseline"          # relative to this script; each run gets its own sub-folder
-RUN_NAME = ""                            # sub-folder name, e.g. "full_3seeds_3epochs";
-                                         # "" -> auto name from settings, e.g. "3seeds_3epochs"
+OUTPUT_DIR = "results/baseline"          # relative to this script
+RUN_NAME = "frozen_meanpool_lr"          # sub-folder; _2, _3, ... added if it exists
+CACHE_DIR = "results/cache"              # feature cache (git-ignored)
 DEVICE = "auto"                          # "auto" -> mps / cuda / cpu
-LOG_EVERY = 100                          # print training loss every N steps
 
-# --- Overfitting diagnostics ---
-TRACK_OVERFITTING = True                 # each epoch: val loss + train metrics in eval mode + learning curves
-TRAIN_EVAL_SIZE = 2000                   # stratified train subset scored each epoch (same size as val);
-                                         # None -> score the full training set (slower)
-TRAIN_EVAL_SEED = 0                      # fixed, so every epoch/seed scores the same train subset
-
-# Snapshot of every setting above, saved with the results for reproducibility
 CONFIG = {k: v for k, v in dict(globals()).items() if k.isupper()}
 
 
 # =============================================================================
-# 1. Imports and constants
+# 1. Imports
 # =============================================================================
-import os
-import platform
-import random
-import sys
-import time
+import hashlib
 import json
+import os
+import re
+import time
+import warnings
 from pathlib import Path
 
-os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # silence tokenizer fork warnings
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import numpy as np
 import pandas as pd
-import sklearn
 import torch
-import transformers
-from torch.utils.data import DataLoader
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
-from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
-                          get_linear_schedule_with_warmup)
+from sklearn.metrics import f1_score, precision_recall_fscore_support
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import Normalizer, StandardScaler
+import statsmodels.api as sm
+from scipy.stats import chi2_contingency
+from transformers import AutoModel, AutoTokenizer
 
-import matplotlib
-matplotlib.use("Agg")  # write figures to file, no window
-import matplotlib.pyplot as plt
-
-LABELS = ["sadness", "joy", "love", "anger", "fear", "surprise"]
-NUM_LABELS = len(LABELS)
+import common
+from common import LABELS, NUM_LABELS, compute_metrics, plt
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_PATH = (SCRIPT_DIR / DATA_DIR).resolve()
-
-def resolve_run_dir():
-    """Output folder for this run: OUTPUT_DIR/RUN_NAME. Never overwrites an earlier run:
-    if the folder already exists, a suffix _2, _3, ... is added."""
-    name = RUN_NAME or f"{len(SEEDS)}seed{'s' if len(SEEDS) > 1 else ''}_{NUM_EPOCHS}epoch{'s' if NUM_EPOCHS > 1 else ''}"
-    if not RUN_NAME and PARTIAL_FREEZE:
-        name += f"_top{NUM_TRAINABLE_LAYERS}layers"
-    if not RUN_NAME:
-        name += f"_lr{LEARNING_RATE:g}"
-    base = (SCRIPT_DIR / OUTPUT_DIR / name).resolve()
-    path, i = base, 2
-    while path.exists():
-        path = base.with_name(f"{base.name}_{i}")
-        i += 1
-    return path
+CACHE_PATH = (SCRIPT_DIR / CACHE_DIR).resolve()
 
 
-OUT_PATH = resolve_run_dir()
+def bootstrap_ci(y_true, y_pred):
+    return common.bootstrap_macro_f1_ci(y_true, y_pred, BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED)
 
 
 # =============================================================================
-# 2. Reproducibility and device
+# 2. Tokenisation statistics
 # =============================================================================
-def set_seed(seed):
-    """Seed every random number generator used (Python, NumPy, PyTorch CPU/MPS/CUDA)."""
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def get_device():
-    """Pick the compute device. Note: MPS (Apple GPU) is not bit-for-bit deterministic,
-    which is one more reason to report results over several seeds."""
-    if DEVICE != "auto":
-        return torch.device(DEVICE)
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
-
-
-def library_versions():
-    """Library versions recorded alongside the results (reproducibility requirement)."""
-    return {
-        "python": sys.version.split()[0],
-        "platform": platform.platform(),
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-        "scikit-learn": sklearn.__version__,
-        "numpy": np.__version__,
-        "pandas": pd.__version__,
-    }
+def token_lengths(texts, tokenizer):
+    """Untruncated sub-word length of each text, including [CLS] and [SEP]."""
+    enc = tokenizer(list(texts), add_special_tokens=True, truncation=False)
+    return np.array([len(ids) for ids in enc["input_ids"]])
 
 
 # =============================================================================
-# 3. Data loading and leakage handling
+# 3. Frozen encoder and feature extraction (+ cache)
 # =============================================================================
-def load_splits():
-    """Load the provided train/validation/test split.
+def load_frozen_encoder(device):
+    """Pre-trained encoder with every parameter frozen (NUM_TRAINABLE_LAYERS = 0)."""
+    model = AutoModel.from_pretrained(MODEL_NAME).to(device)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad = False
+    assert not any(p.requires_grad for p in model.parameters())
+    return model
 
-    The EDA found identical texts shared across splits (5 train∩val, 11 train∩test,
-    3 val∩test). With REMOVE_SPLIT_OVERLAP, such texts are removed from the later split
-    (val loses texts seen in train; test loses texts seen in train or val), so evaluation
-    never scores a sentence the model was trained or selected on."""
-    train = pd.read_csv(DATA_PATH / "training.csv")
-    val = pd.read_csv(DATA_PATH / "validation.csv")
-    test = pd.read_csv(DATA_PATH / "test.csv")
 
-    if REMOVE_SPLIT_OVERLAP:
-        seen = set(train["text"])
-        n_val = len(val)
-        val = val[~val["text"].isin(seen)]
-        seen |= set(val["text"])
-        n_test = len(test)
-        test = test[~test["text"].isin(seen)]
-        print(f"Leakage filter: removed {n_val - len(val)} val and {n_test - len(test)} test texts")
+class PeakMemory:
+    """Peak device memory during extraction. CUDA has a native peak counter; MPS does not,
+    so the current allocation is sampled after every batch (a close lower bound)."""
 
-    return (train.reset_index(drop=True), val.reset_index(drop=True), test.reset_index(drop=True))
+    def __init__(self, device):
+        self.device, self.peak = device, 0
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
+    def sample(self):
+        if self.device.type == "mps":
+            self.peak = max(self.peak, torch.mps.current_allocated_memory())
+        elif self.device.type == "cuda":
+            self.peak = torch.cuda.max_memory_allocated(self.device)
+
+    @property
+    def mb(self):
+        return round(self.peak / 2**20, 1) if self.device.type in ("mps", "cuda") else None
+
+
+@torch.no_grad()
+def run_encoder(texts, tokenizer, model, device, memory=None):
+    """Yield (batch_indices, hidden_states [B, 7, T, H], attention_mask [B, T]) per batch.
+
+    Texts are processed in length-sorted order so dynamic padding (to the longest text in the
+    batch) wastes little compute; batch_indices map each row back to its original position.
+    This generator is the single place the encoder is run: other consumers (e.g. caching
+    token-level last-layer outputs in fp16 for the proposed model) can be added next to
+    mean_pool_all_layers without touching it."""
+    texts = list(texts)
+    order = np.argsort([len(t) for t in texts], kind="stable")
+    for start in range(0, len(texts), EXTRACT_BATCH_SIZE):
+        idx = order[start:start + EXTRACT_BATCH_SIZE]
+        enc = tokenizer([texts[i] for i in idx], padding=True, truncation=True,
+                        max_length=MAX_LENGTH, return_tensors="pt").to(device)
+        out = model(**enc, output_hidden_states=True)
+        hidden = torch.stack(out.hidden_states, dim=1)   # [B, 7, T, H]
+        if memory is not None:
+            memory.sample()
+        yield idx, hidden, enc["attention_mask"]
+
+
+def mean_pool_all_layers(texts, tokenizer, model, device, memory=None):
+    """Masked mean pooling of every hidden state: returns float32 array [N, 7, H]."""
+    feats = None
+    for idx, hidden, mask in run_encoder(texts, tokenizer, model, device, memory):
+        m = mask[:, None, :, None].to(hidden.dtype)        # [B, 1, T, 1]; 0 on padding
+        pooled = (hidden * m).sum(dim=2) / m.sum(dim=2)    # [B, 7, H]
+        pooled = pooled.float().cpu().numpy()
+        if feats is None:
+            feats = np.empty((len(texts),) + pooled.shape[1:], dtype=np.float32)
+        feats[idx] = pooled
+    return feats
+
+
+def cache_key(split, texts, kind):
+    """Cache file stem; the hash covers model, max length and the exact texts, so changing the
+    leakage filter or MAX_LENGTH creates a new cache instead of silently reusing a stale one."""
+    h = hashlib.sha1("\n".join([MODEL_NAME, str(MAX_LENGTH), kind, *texts]).encode()).hexdigest()[:10]
+    return CACHE_PATH / f"{split}_{kind}_{h}"
+
+
+def get_features(split, texts, tokenizer, model, device):
+    """Mean-pooled features [N, 7, 768] for a split, loaded from cache if present.
+    Returns (features, extraction stats); stats are saved with the cache so the compute report
+    is complete even when extraction did not run in this session."""
+    stem = cache_key(split, list(texts), "meanpool_all_layers")
+    npy, meta = stem.with_suffix(".npy"), stem.with_suffix(".json")
+    if npy.exists() and meta.exists():
+        print(f"  {split}: loaded cached features {npy.name}")
+        return np.load(npy), {**json.loads(meta.read_text()), "from_cache": True}
+
+    memory = PeakMemory(device)
+    t0 = time.time()
+    feats = mean_pool_all_layers(texts, tokenizer, model, device, memory)
+    stats = {"extract_time_s": round(time.time() - t0, 1), "peak_memory_mb": memory.mb,
+             "device": str(device), "shape": list(feats.shape)}
+    CACHE_PATH.mkdir(parents=True, exist_ok=True)
+    np.save(npy, feats)
+    meta.write_text(json.dumps(stats, indent=2))
+    print(f"  {split}: extracted {feats.shape} in {stats['extract_time_s']}s -> {npy.name}")
+    return feats, {**stats, "from_cache": False}
 
 
 # =============================================================================
-# 4. Tokenisation and DataLoaders
+# 4. Logistic regression with C tuned on validation
 # =============================================================================
-def make_loader(df, tokenizer, batch_size, shuffle, seed=0):
-    """Build a DataLoader that tokenises each batch on the fly.
-    Padding is dynamic (to the longest text in the batch), which is faster than
-    padding everything to MAX_LENGTH because tweets are short."""
-    data = list(zip(df["text"].tolist(), df["label"].tolist()))
+def make_logreg(C, scaling="standard", max_iter=LOGREG_MAX_ITER):
+    """Optional feature scaling (fit on the training data only, inside the pipeline) +
+    multinomial L2-regularised logistic regression."""
+    steps = {"standard": [StandardScaler()], "l2": [Normalizer(norm="l2")], "none": []}[scaling]
+    return make_pipeline(
+        *steps,
+        LogisticRegression(C=C, multi_class="multinomial", solver="lbfgs",
+                           max_iter=max_iter, random_state=LOGREG_RANDOM_STATE),
+    )
 
-    def collate(batch):
-        texts, labels = zip(*batch)
-        enc = tokenizer(list(texts), padding=True, truncation=True,
-                        max_length=MAX_LENGTH, return_tensors="pt")
-        enc["labels"] = torch.tensor(labels, dtype=torch.long)
-        return enc
 
-    generator = torch.Generator().manual_seed(seed)  # makes the shuffle order seed-dependent
-    return DataLoader(data, batch_size=batch_size, shuffle=shuffle,
-                      collate_fn=collate, generator=generator)
+def fit_one(X_train, y_train, X_val, y_val, C, scaling, label=""):
+    """Fit one config on train and score it on val. If lbfgs does not converge, refit once
+    with LOGREG_RETRY_MAX_ITER so an under-trained model never wins (or loses) the search."""
+    def fit(max_iter):
+        model = make_logreg(C, scaling, max_iter)
+        t0 = time.time()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ConvergenceWarning)
+            model.fit(X_train, y_train)
+        ok = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
+        return model, time.time() - t0, ok
+
+    model, fit_time, converged = fit(LOGREG_MAX_ITER)
+    retried = False
+    if not converged:
+        model, fit_time, converged = fit(LOGREG_RETRY_MAX_ITER)
+        retried = True
+    pred = model.predict(X_val)
+    f1 = float(f1_score(y_val, pred, average="macro"))
+    rec = {"scaling": scaling, "C": float(C), "val_macro_f1": f1, "fit_time_s": round(fit_time, 2),
+           "n_iter": int(model[-1].n_iter_[0]), "converged": converged, "retried": retried}
+    print(f"  {label}{scaling:<8} C={C:<8g} val macro-F1 {f1:.4f}  ({fit_time:.1f}s, {rec['n_iter']} iter"
+          f"{', retried' if retried else ''}{'' if converged else ', NOT converged'})")
+    return model, pred, rec
+
+
+def search_C(X_train, y_train, X_val, y_val, scaling="standard", fine=True, label=""):
+    """C search for one scaling, on val macro-F1:
+    1. coarse grid C_GRID;
+    2. while the best C sits on a grid edge, extend that edge by x10 (max MAX_EDGE_EXTENSIONS);
+    3. if fine, try best C x FINE_C_FACTORS.
+    The winning model is already fitted on the full training set (that is the refit).
+    Returns (best model, best val predictions, best record, all records)."""
+    tried, best = {}, None
+
+    def run(C):
+        nonlocal best
+        C = float(f"{C:.6g}")
+        if C in tried:
+            return
+        model, pred, rec = fit_one(X_train, y_train, X_val, y_val, C, scaling, label)
+        tried[C] = rec
+        if best is None or rec["val_macro_f1"] > best[2]["val_macro_f1"]:
+            best = (model, pred, rec)
+
+    for C in C_GRID:
+        run(C)
+    for _ in range(MAX_EDGE_EXTENSIONS):
+        lo, hi, c = min(tried), max(tried), best[2]["C"]
+        if c == lo:
+            run(lo / 10)
+        elif c == hi:
+            run(hi * 10)
+        else:
+            break
+    if fine:
+        c = best[2]["C"]
+        for f in FINE_C_FACTORS:
+            run(c * f)
+    records = sorted(tried.values(), key=lambda r: r["C"])
+    return best[0], best[1], best[2], records
 
 
 # =============================================================================
-# 5. Metrics
+# 5. Diagnostics
 # =============================================================================
-def compute_metrics(y_true, y_pred):
-    """Accuracy, macro-F1 (primary metric: weights all six emotions equally despite the
-    imbalance) and per-class F1 (to see the minority classes love / surprise)."""
-    per_class = f1_score(y_true, y_pred, labels=range(NUM_LABELS), average=None, zero_division=0)
-    return {
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-        "macro_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
-        "per_class_f1": {name: float(v) for name, v in zip(LABELS, per_class)},
-    }
+def per_class_table(y_train, y_eval, y_pred):
+    """Per-class precision / recall / F1 with class counts (shows the imbalance)."""
+    p, r, f, support = precision_recall_fscore_support(
+        y_eval, y_pred, labels=range(NUM_LABELS), zero_division=0)
+    train_counts = np.bincount(y_train, minlength=NUM_LABELS)
+    return pd.DataFrame({
+        "class": LABELS, "train_count": train_counts,
+        "train_share": np.round(train_counts / train_counts.sum(), 4),
+        "eval_count": support, "precision": p.round(4), "recall": r.round(4), "f1": f.round(4)})
 
 
-def bootstrap_macro_f1_ci(y_true, y_pred, n=BOOTSTRAP_SAMPLES, seed=BOOTSTRAP_SEED):
-    """95% bootstrap confidence interval for macro-F1, resampling evaluation examples.
-    This captures uncertainty from the finite evaluation set (seeds capture training noise)."""
-    rng = np.random.default_rng(seed)
+def length_bucket_table(content_lengths, y_true, y_pred):
+    """Macro-F1 by tweet length (sub-word tokens excluding [CLS]/[SEP]). Long tweets average
+    more tokens into one vector, so a drop here hints at mean-pooling dilution.
+    Macro-F1 per bucket averages over the classes present in that bucket."""
+    rows = []
     y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
-    scores = []
-    for _ in range(n):
-        idx = rng.integers(0, len(y_true), len(y_true))
-        scores.append(f1_score(y_true[idx], y_pred[idx], average="macro", zero_division=0))
-    lo, hi = np.percentile(scores, [2.5, 97.5])
-    return [float(lo), float(hi)]
+    for lo, hi in LENGTH_BUCKETS:
+        sel = (content_lengths >= lo) & (content_lengths <= (hi if hi is not None else np.inf))
+        name = f"<={hi}" if lo == 0 else (f">{lo - 1}" if hi is None else f"{lo}-{hi}")
+        if sel.sum() == 0:
+            rows.append({"bucket": name, "n": 0, "macro_f1": None, "accuracy": None})
+            continue
+        present = np.unique(y_true[sel])
+        lo_ci, hi_ci = common.bootstrap_macro_f1_ci(y_true[sel], y_pred[sel], BOOTSTRAP_SAMPLES,
+                                                    BOOTSTRAP_SEED, labels=present)
+        rows.append({"bucket": name, "n": int(sel.sum()),
+                     "macro_f1": round(float(f1_score(y_true[sel], y_pred[sel], labels=present,
+                                                      average="macro", zero_division=0)), 4),
+                     "ci_low": round(lo_ci, 4), "ci_high": round(hi_ci, 4),
+                     "accuracy": round(float((y_true[sel] == y_pred[sel]).mean()), 4)})
+    return pd.DataFrame(rows)
 
 
-def summarise_runs(runs):
-    """Mean and sample std of each metric across seeds."""
-    def stat(values):
-        values = np.asarray(values, dtype=float)
-        return {"mean": float(values.mean()),
-                "std": float(values.std(ddof=1)) if len(values) > 1 else 0.0}
+def layer_probe(feats_train, y_train, feats_val, y_val, scaling):
+    """Same LR pipeline as the tuned baseline (its scaling; C searched on the coarse grid with
+    edge extension) on each cached hidden state."""
+    rows = []
+    for layer in range(feats_train.shape[1]):
+        _, _, best, _ = search_C(feats_train[:, layer], y_train, feats_val[:, layer], y_val,
+                                 scaling=scaling, fine=False, label=f"layer {layer}: ")
+        rows.append({"layer": layer, "name": "embeddings" if layer == 0 else f"layer {layer}",
+                     "scaling": scaling, "best_C": best["C"],
+                     "val_macro_f1": round(best["val_macro_f1"], 4)})
+    return pd.DataFrame(rows)
 
-    return {
-        "accuracy": stat([r["accuracy"] for r in runs]),
-        "macro_f1": stat([r["macro_f1"] for r in runs]),
-        "per_class_f1": {c: stat([r["per_class_f1"][c] for r in runs]) for c in LABELS},
-    }
+
+def logit_effects(correct, predictors):
+    """Logistic regression of P(correct) on the given predictors (dict name -> array).
+    Returns odds ratio, its 95% CI and p-value per predictor (OR < 1 = more errors)."""
+    X = sm.add_constant(pd.DataFrame(predictors).astype(float))
+    fit = sm.Logit(np.asarray(correct, dtype=float), X).fit(disp=0)
+    ci = np.exp(fit.conf_int())
+    return {name: {"coef": round(float(fit.params[name]), 4),
+                   "odds_ratio": round(float(np.exp(fit.params[name])), 4),
+                   "or_95ci": [round(float(ci.loc[name, 0]), 4), round(float(ci.loc[name, 1]), 4)],
+                   "p_value": float(fit.pvalues[name])}
+            for name in predictors}
+
+
+def stats_tests(texts, content_lengths, y_true, y_pred):
+    """Significance tests for the two failure hypotheses (on the tuned baseline, val only).
+    Length: logistic regression correct ~ log(length) (trend over the bucket table).
+    Negation: chi-square on the 2x2 (negation x correct) table, then
+              correct ~ negation + log(length), because long tweets contain negation words more
+              often, so the raw effect is partly a length effect."""
+    correct = (np.asarray(y_true) == np.asarray(y_pred)).astype(int)
+    log_len = np.log(np.maximum(content_lengths, 1))
+    out = {"length_trend": logit_effects(correct, {"log_length": log_len})}
+    for name, pat in [("spec_words", _NEG_SPEC), ("with_apostrophe_free_contractions", _NEG_EXT)]:
+        neg = np.array([bool(pat.search(t)) for t in texts]).astype(int)
+        table = pd.crosstab(neg, correct).reindex(index=[0, 1], columns=[0, 1], fill_value=0)
+        chi2, p, _, _ = chi2_contingency(table.values)
+        out[f"negation_{name}"] = {
+            "error_rate_with_negation_pct": round(100 * float(1 - correct[neg == 1].mean()), 1),
+            "error_rate_without_negation_pct": round(100 * float(1 - correct[neg == 0].mean()), 1),
+            "n_with_negation": int(neg.sum()), "n_without_negation": int((1 - neg).sum()),
+            "chi2": round(float(chi2), 3), "chi2_p_value": float(p),
+            "logit_negation_plus_length": logit_effects(correct, {"negation": neg, "log_length": log_len}),
+        }
+    return out
+
+
+def plot_layer_probe(df, path):
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.plot(df["layer"], df["val_macro_f1"], "-o")
+    ax.set_xticks(df["layer"], ["emb"] + [str(i) for i in df["layer"][1:]])
+    ax.set_xlabel("Hidden state (0 = embedding output)")
+    ax.set_ylabel("Validation macro-F1")
+    ax.set_title(f"Layer probe: frozen {MODEL_NAME}, mean pooling + LR")
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_length_buckets(df, path, split):
+    fig, ax = plt.subplots(figsize=(6, 4))
+    f1 = df["macro_f1"].fillna(0).values
+    err = np.vstack([f1 - df["ci_low"].fillna(0).values, df["ci_high"].fillna(0).values - f1])
+    ax.bar(df["bucket"], f1, yerr=err, capsize=4)
+    for i, (hi, n) in enumerate(zip(df["ci_high"].fillna(0), df["n"])):
+        ax.text(i, hi + 0.015, f"n={n}", ha="center", fontsize=9)
+    ax.set_xlabel("Tweet length (sub-word tokens)")
+    ax.set_ylabel(f"{split} macro-F1")
+    ax.set_ylim(0, 1.05)
+    ax.set_title("Macro-F1 by tweet length (95% bootstrap CI)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+_NEG_SPEC = re.compile(r"\b(?:" + "|".join(NEGATION_WORDS) + r")\b|n't", re.IGNORECASE)
+_NEG_EXT = re.compile(r"\b(?:" + "|".join(NEGATION_WORDS + NEGATION_CONTRACTIONS) + r")\b|n't",
+                      re.IGNORECASE)
+
+
+def negation_stats(all_texts, error_texts):
+    """How many misclassified texts contain a negation / contrast word, compared with the
+    base rate in the whole evaluation split (a higher rate among errors = a real weakness)."""
+    def count(pattern, texts):
+        return int(sum(bool(pattern.search(t)) for t in texts))
+    out = {}
+    for name, pat in [("spec_words", _NEG_SPEC), ("with_apostrophe_free_contractions", _NEG_EXT)]:
+        n_err, n_all = count(pat, error_texts), count(pat, all_texts)
+        out[name] = {"errors_with_negation": n_err, "n_errors": len(error_texts),
+                     "error_rate_pct": round(100 * n_err / max(len(error_texts), 1), 1),
+                     "eval_with_negation": n_all, "n_eval": len(all_texts),
+                     "base_rate_pct": round(100 * n_all / max(len(all_texts), 1), 1)}
+    return out
 
 
 # =============================================================================
-# 6. Reference model: TF-IDF + logistic regression
+# 6. TF-IDF + logistic regression reference (fixed C)
 # =============================================================================
 def run_tfidf_reference(train_df, val_df, test_df):
-    """Classical bag-of-words reference. The solver is deterministic, so a single run is
-    enough; its uncertainty is reported with the bootstrap CI instead of seed std."""
-    print("\n=== TF-IDF + logistic regression reference ===")
+    print("\n=== TF-IDF + logistic regression reference (C fixed) ===")
     t0 = time.time()
-    vectorizer = TfidfVectorizer(ngram_range=TFIDF_NGRAM_RANGE, min_df=TFIDF_MIN_DF, sublinear_tf=True)
-    X_train = vectorizer.fit_transform(train_df["text"])  # fitted on training data only
-    clf = LogisticRegression(C=LOGREG_C, max_iter=LOGREG_MAX_ITER)
+    vec = TfidfVectorizer(ngram_range=TFIDF_NGRAM_RANGE, min_df=TFIDF_MIN_DF, sublinear_tf=True)
+    X_train = vec.fit_transform(train_df["text"])
+    clf = LogisticRegression(C=TFIDF_LOGREG_C, max_iter=LOGREG_MAX_ITER)
     clf.fit(X_train, train_df["label"])
     train_time = time.time() - t0
-
-    val_pred = clf.predict(vectorizer.transform(val_df["text"]))
-    result = {
-        "train_time_s": round(train_time, 2),
-        "n_features": int(X_train.shape[1]),
-        "n_parameters": int(clf.coef_.size + clf.intercept_.size),
-        "val": compute_metrics(val_df["label"], val_pred),
-        "val_macro_f1_95ci": bootstrap_macro_f1_ci(val_df["label"], val_pred),
-    }
+    val_pred = clf.predict(vec.transform(val_df["text"]))
+    res = {"train_time_s": round(train_time, 2), "n_features": int(X_train.shape[1]),
+           "n_parameters": int(clf.coef_.size + clf.intercept_.size),
+           "val": compute_metrics(val_df["label"], val_pred),
+           "val_macro_f1_95ci": bootstrap_ci(val_df["label"], val_pred)}
     if EVALUATE_ON_TEST:
-        test_pred = clf.predict(vectorizer.transform(test_df["text"]))
-        result["test"] = compute_metrics(test_df["label"], test_pred)
-        result["test_macro_f1_95ci"] = bootstrap_macro_f1_ci(test_df["label"], test_pred)
+        test_pred = clf.predict(vec.transform(test_df["text"]))
+        res["test"] = compute_metrics(test_df["label"], test_pred)
+        res["test_macro_f1_95ci"] = bootstrap_ci(test_df["label"], test_pred)
+    print(f"  val macro-F1 {res['val']['macro_f1']:.4f}  accuracy {res['val']['accuracy']:.4f}")
+    return res
 
-    print(f"val macro-F1 {result['val']['macro_f1']:.4f}  accuracy {result['val']['accuracy']:.4f}  "
-          f"({train_time:.1f}s)")
+
+# =============================================================================
+# 7. Evaluation of the baseline on one split (val, or test in the final run)
+# =============================================================================
+def evaluate_split(split, df, y_pred, content_len, y_train, out_dir):
+    """Metrics, bootstrap CI and all per-split diagnostics; writes CSV/PNG files."""
+    y = df["label"].values
+    metrics = compute_metrics(y, y_pred)
+    metrics["macro_f1_95ci"] = bootstrap_ci(y, y_pred)
+
+    common.plot_confusion(y, y_pred, f"Frozen {MODEL_NAME} + mean pool + LR ({split})",
+                          out_dir / f"confusion_matrix_{split}.png")
+    pc = per_class_table(y_train, y, y_pred)
+    pc.to_csv(out_dir / f"per_class_{split}.csv", index=False)
+    lb = length_bucket_table(content_len, y, y_pred)
+    lb.to_csv(out_dir / f"length_buckets_{split}.csv", index=False)
+    plot_length_buckets(lb, out_dir / f"length_buckets_{split}.png", split)
+    errors = common.save_errors(df, y_pred, out_dir / f"errors_{split}.csv")
+    neg = negation_stats(df["text"].tolist(), errors["text"].tolist())
+    result = {"metrics": metrics, "per_class": pc.to_dict(orient="records"),
+              "length_buckets": lb.to_dict(orient="records"), "negation": neg,
+              "n_errors": len(errors)}
+    if split == "val":   # hypothesis tests are part of model development -> validation only
+        result["stats_tests"] = stats_tests(df["text"].tolist(), content_len, y, y_pred)
+        with open(out_dir / "stats_tests_val.json", "w") as f:
+            json.dump(result["stats_tests"], f, indent=2)
     return result
 
 
 # =============================================================================
-# 7. Encoder fine-tuning and evaluation
+# 8. Main
 # =============================================================================
-@torch.no_grad()
-def evaluate(model, loader, device):
-    """Score a loader in eval mode (dropout off). Returns (predicted label ids, mean loss).
-    The loss is always plain unweighted cross-entropy, even if training later uses a
-    modified loss, so loss curves stay comparable across experiments."""
-    model.eval()
-    eval_loss_fn = torch.nn.CrossEntropyLoss(reduction="sum")
-    preds, total_loss, n = [], 0.0, 0
-    for batch in loader:
-        batch = {k: v.to(device) for k, v in batch.items()}
-        labels = batch.pop("labels")
-        logits = model(**batch).logits
-        total_loss += eval_loss_fn(logits, labels).item()
-        n += labels.size(0)
-        preds.append(logits.argmax(dim=-1).cpu())
-    return torch.cat(preds).numpy(), total_loss / n
+def main():
+    out_dir = common.unique_dir((SCRIPT_DIR / OUTPUT_DIR / RUN_NAME).resolve())
+    out_dir.mkdir(parents=True)
+    device = common.get_device(DEVICE)
+    versions = common.library_versions()
+    print("Device:", device)
+    print("Versions:", versions)
 
-
-def predict(model, loader, device):
-    """Return predicted label ids for every example in the loader."""
-    return evaluate(model, loader, device)[0]
-
-
-def train_eval_subset(train_df):
-    """Fixed, stratified subset of the training data, scored each epoch in eval mode so that
-    train and validation metrics are measured the same way (the overfitting gap)."""
-    if TRAIN_EVAL_SIZE is None or TRAIN_EVAL_SIZE >= len(train_df):
-        return train_df
-    frac = TRAIN_EVAL_SIZE / len(train_df)
-    return (train_df.groupby("label", group_keys=False)
-            .apply(lambda g: g.sample(frac=frac, random_state=TRAIN_EVAL_SEED))
-            .reset_index(drop=True))
-
-
-def apply_partial_freeze(model):
-    """Freeze the embeddings and the lower Transformer layers so only the top
-    NUM_TRAINABLE_LAYERS layers and the classification head are updated.
-    Lower layers hold general language knowledge from pre-training; the top layers are
-    the most task-specific, so they are the ones worth adapting to emotions."""
-    base = model.base_model                       # the encoder without the classification head
-    layers = (base.transformer.layer if hasattr(base, "transformer")   # DistilBERT
-              else base.encoder.layer)                                 # BERT / RoBERTa
-    n_layers = len(layers)
-    if not 0 <= NUM_TRAINABLE_LAYERS <= n_layers:
-        raise ValueError(f"NUM_TRAINABLE_LAYERS must be between 0 and {n_layers}")
-
-    for p in base.embeddings.parameters():
-        p.requires_grad = False
-    for layer in layers[: n_layers - NUM_TRAINABLE_LAYERS]:
-        for p in layer.parameters():
-            p.requires_grad = False
-    n_frozen = n_layers - NUM_TRAINABLE_LAYERS
-    frozen = "embeddings" + (f" + layers 1-{n_frozen}" if n_frozen else "")
-    print(f"  partial freeze: {frozen} frozen, top {NUM_TRAINABLE_LAYERS} layer(s) + head trained")
-
-
-def build_optimizer(model, num_training_steps):
-    """AdamW (no weight decay on bias / LayerNorm, the usual BERT recipe) with a
-    linear warm-up followed by linear decay to zero. Frozen parameters are left out,
-    which also saves the optimizer memory they would otherwise need."""
-    no_decay = ("bias", "LayerNorm.weight")
-    trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-    groups = [
-        {"params": [p for n, p in trainable if not any(nd in n for nd in no_decay)],
-         "weight_decay": WEIGHT_DECAY},
-        {"params": [p for n, p in trainable if any(nd in n for nd in no_decay)],
-         "weight_decay": 0.0},
-    ]
-    optimizer = torch.optim.AdamW(groups, lr=LEARNING_RATE)
-    scheduler = get_linear_schedule_with_warmup(
-        optimizer, int(WARMUP_RATIO * num_training_steps), num_training_steps)
-    return optimizer, scheduler
-
-
-def train_one_seed(seed, train_df, val_df, test_df, tokenizer, device):
-    """Fine-tune a fresh copy of the pre-trained encoder with one seed.
-    Returns the metrics dict plus validation (and optionally test) predictions."""
-    print(f"\n=== Encoder run, seed {seed} ===")
-    set_seed(seed)  # also fixes the random initialisation of the classification head
-
-    model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL_NAME, num_labels=NUM_LABELS,
-        id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)},
-    ).to(device)
-    if PARTIAL_FREEZE:
-        apply_partial_freeze(model)
-    n_params = sum(p.numel() for p in model.parameters())
-    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"  parameters: {n_params:,} total, {n_trainable:,} trainable ({n_trainable / n_params:.1%})")
-
-    train_loader = make_loader(train_df, tokenizer, BATCH_SIZE, shuffle=True, seed=seed)
-    val_loader = make_loader(val_df, tokenizer, EVAL_BATCH_SIZE, shuffle=False)
-    if TRACK_OVERFITTING:
-        train_eval_df = train_eval_subset(train_df)
-        train_eval_loader = make_loader(train_eval_df, tokenizer, EVAL_BATCH_SIZE, shuffle=False)
-    optimizer, scheduler = build_optimizer(model, len(train_loader) * NUM_EPOCHS)
-
-    # Plain (unweighted) cross-entropy. Kept explicit so refinements such as class
-    # weights or focal loss can later be swapped in here, changing only this line.
-    loss_fn = torch.nn.CrossEntropyLoss()
-
-    history, best_f1, best_epoch, best_state = [], -1.0, None, None
-    t0 = time.time()
-    for epoch in range(1, NUM_EPOCHS + 1):
-        # --- training pass ---
-        model.train()
-        running = 0.0
-        for step, batch in enumerate(train_loader, 1):
-            batch = {k: v.to(device) for k, v in batch.items()}
-            labels = batch.pop("labels")
-            loss = loss_fn(model(**batch).logits, labels)
-
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_GRAD_NORM)
-            optimizer.step()
-            scheduler.step()
-
-            running += loss.item()
-            if step % LOG_EVERY == 0:
-                print(f"  epoch {epoch} step {step}/{len(train_loader)}  loss {running / step:.4f}")
-
-        # --- validation pass: keep the epoch with the best macro-F1 ---
-        val_pred_epoch, val_loss = evaluate(model, val_loader, device)
-        val_metrics = compute_metrics(val_df["label"], val_pred_epoch)
-        record = {"epoch": epoch, "train_loss": running / len(train_loader),  # running avg, dropout on
-                  "val_loss": val_loss,
-                  "val_macro_f1": val_metrics["macro_f1"], "val_accuracy": val_metrics["accuracy"]}
-        print(f"  epoch {epoch} done: train loss {record['train_loss']:.4f}  val loss {val_loss:.4f}  "
-              f"val macro-F1 {val_metrics['macro_f1']:.4f}  val acc {val_metrics['accuracy']:.4f}")
-
-        # --- overfitting check: score the train subset exactly like validation ---
-        if TRACK_OVERFITTING:
-            tr_pred, tr_loss = evaluate(model, train_eval_loader, device)
-            tr_metrics = compute_metrics(train_eval_df["label"], tr_pred)
-            record.update({"train_eval_loss": tr_loss,
-                           "train_eval_macro_f1": tr_metrics["macro_f1"],
-                           "train_eval_accuracy": tr_metrics["accuracy"],
-                           "gap_macro_f1": tr_metrics["macro_f1"] - val_metrics["macro_f1"],
-                           "gap_loss": val_loss - tr_loss})
-            print(f"           train(eval) loss {tr_loss:.4f}  train(eval) macro-F1 {tr_metrics['macro_f1']:.4f}  "
-                  f"| gap F1 {record['gap_macro_f1']:+.4f}  gap loss {record['gap_loss']:+.4f}")
-        history.append(record)
-        if val_metrics["macro_f1"] > best_f1:
-            best_f1, best_epoch = val_metrics["macro_f1"], epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    train_time = time.time() - t0
-
-    # --- final evaluation with the best checkpoint ---
-    model.load_state_dict(best_state)
-    val_pred = predict(model, val_loader, device)
-    result = {
-        "seed": seed,
-        "best_epoch": best_epoch,
-        "train_time_s": round(train_time, 1),
-        "n_parameters": int(n_params),
-        "n_trainable_parameters": int(n_trainable),
-        "history": history,
-        "val": compute_metrics(val_df["label"], val_pred),
-        "val_macro_f1_95ci": bootstrap_macro_f1_ci(val_df["label"], val_pred),
-    }
-    test_pred = None
+    # --- data (leakage filter first) ---
+    train_df, val_df, test_df = common.load_splits(DATA_PATH, REMOVE_SPLIT_OVERLAP)
+    print(f"Sizes: train {len(train_df)}, val {len(val_df)}, test {len(test_df)}")
+    splits = {"train": train_df, "val": val_df}
     if EVALUATE_ON_TEST:
-        test_loader = make_loader(test_df, tokenizer, EVAL_BATCH_SIZE, shuffle=False)
-        test_pred = predict(model, test_loader, device)
-        result["test"] = compute_metrics(test_df["label"], test_pred)
-        result["test_macro_f1_95ci"] = bootstrap_macro_f1_ci(test_df["label"], test_pred)
+        splits["test"] = test_df
+    report = {"config": CONFIG, "versions": versions, "device": str(device),
+              "data_sizes": {"train": len(train_df), "val": len(val_df), "test": len(test_df)}}
 
-    # free GPU memory before the next seed (important on an 8GB machine)
-    del model, optimizer, scheduler, best_state
+    # --- tokenisation statistics ---
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    lengths = {s: token_lengths(df["text"], tokenizer) for s, df in splits.items()}
+    report["truncation_pct"] = {}
+    for s, L in lengths.items():
+        pct = 100 * float((L > MAX_LENGTH).mean())
+        report["truncation_pct"][s] = round(pct, 3)
+        print(f"  {s}: {pct:.2f}% of tweets truncated at {MAX_LENGTH} tokens "
+              f"(max length {L.max()}, mean {L.mean():.1f})")
+
+    # --- references ---
+    if RUN_TFIDF_REFERENCE:
+        report["tfidf_reference"] = run_tfidf_reference(train_df, val_df, test_df)
+
+    # --- frozen feature extraction (cached) ---
+    print(f"\n=== Feature extraction: frozen {MODEL_NAME}, masked mean pooling, all layers ===")
+    encoder = load_frozen_encoder(device)
+    n_encoder = sum(p.numel() for p in encoder.parameters())
+    feats, extract_stats = {}, {}
+    for s, df in splits.items():
+        feats[s], extract_stats[s] = get_features(s, df["text"].tolist(), tokenizer, encoder, device)
+    del encoder
     if device.type == "mps":
         torch.mps.empty_cache()
     elif device.type == "cuda":
         torch.cuda.empty_cache()
-    return result, val_pred, test_pred
 
+    # --- baseline: LR on the last layer; scaling x C tuned on val macro-F1 ---
+    print(f"\n=== Baseline: LR on hidden state {BASELINE_LAYER} (scaling x C tuned on val macro-F1) ===")
+    y_train, y_val = train_df["label"].values, val_df["label"].values
+    X = {s: f[:, BASELINE_LAYER] for s, f in feats.items()}
+    t0 = time.time()
+    per_scaling, all_records = {}, []
+    for scaling in SCALINGS:
+        model, pred, best_rec, recs = search_C(X["train"], y_train, X["val"], y_val, scaling)
+        per_scaling[scaling] = (model, pred, best_rec)
+        all_records += recs
+        print(f"  -> best for {scaling}: C={best_rec['C']:g}  val macro-F1 {best_rec['val_macro_f1']:.4f}")
+    tuning_time = time.time() - t0
+    best_scaling = max(per_scaling, key=lambda s: per_scaling[s][2]["val_macro_f1"])
+    clf, best_val_pred, best_rec = per_scaling[best_scaling]
+    best_C, best_fit_time = best_rec["C"], best_rec["fit_time_s"]
+    lr = clf[-1]
+    n_trainable = int(lr.coef_.size + lr.intercept_.size)
+    print(f"  selected: scaling={best_scaling}, C={best_C:g} (val macro-F1 {best_rec['val_macro_f1']:.4f})")
+    pd.DataFrame(all_records).to_csv(out_dir / "c_search.csv", index=False)
 
-# =============================================================================
-# 8. Outputs: confusion matrix, error examples, summary table
-# =============================================================================
-def plot_confusion(y_true, y_pred, title, path):
-    """Row-normalised confusion matrix (each row = true class, sums to 1)."""
-    cm = confusion_matrix(y_true, y_pred, labels=range(NUM_LABELS), normalize="true")
-    fig, ax = plt.subplots(figsize=(6.5, 5.5))
-    im = ax.imshow(cm, cmap="Blues", vmin=0, vmax=1)
-    ax.set_xticks(range(NUM_LABELS), LABELS, rotation=45, ha="right")
-    ax.set_yticks(range(NUM_LABELS), LABELS)
-    ax.set_xlabel("Predicted")
-    ax.set_ylabel("True")
-    ax.set_title(title)
-    for i in range(NUM_LABELS):
-        for j in range(NUM_LABELS):
-            ax.text(j, i, f"{cm[i, j]:.2f}", ha="center", va="center",
-                    color="white" if cm[i, j] > 0.5 else "black", fontsize=9)
-    fig.colorbar(im, ax=ax, fraction=0.046)
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    # Is the selected config really better? Paired bootstrap on val against the best config of
+    # every other scaling and against the previous baseline config (DEFAULT_SCALING, DEFAULT_C).
+    _, default_pred, _ = fit_one(X["train"], y_train, X["val"], y_val,
+                                           DEFAULT_C, DEFAULT_SCALING, "previous config: ")
+    others = {f"best_{s}": per_scaling[s][1] for s in SCALINGS if s != best_scaling}
+    others[f"previous_{DEFAULT_SCALING}_C{DEFAULT_C:g}"] = default_pred
+    comparisons = {name: common.paired_bootstrap_diff(y_val, best_val_pred, p,
+                                                      BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED)
+                   for name, p in others.items()}
+    report["baseline"] = {"selected": {"scaling": best_scaling, "C": best_C},
+                          "best_per_scaling": {s: v[2] for s, v in per_scaling.items()},
+                          "c_search": all_records,
+                          "paired_comparisons_val": comparisons}
 
+    # --- evaluation + diagnostics ---
+    for s in [k for k in splits if k != "train"]:
+        df = splits[s]
+        res = evaluate_split(s, df, clf.predict(X[s]), lengths[s] - 2, y_train, out_dir)
+        report["baseline"][s] = res
 
-def plot_learning_curves(runs, path):
-    """Train (eval mode) vs validation loss and macro-F1 per epoch, one colour per seed.
-    Overfitting shows as validation loss rising / val F1 falling while train keeps improving."""
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    colors = plt.cm.tab10.colors
-    for i, r in enumerate(runs):
-        h = r["history"]
-        ep = [x["epoch"] for x in h]
-        c = colors[i % len(colors)]
-        axes[0].plot(ep, [x["train_eval_loss"] for x in h], "-o", color=c, label=f"train, seed {r['seed']}")
-        axes[0].plot(ep, [x["val_loss"] for x in h], "--s", color=c, label=f"val, seed {r['seed']}")
-        axes[1].plot(ep, [x["train_eval_macro_f1"] for x in h], "-o", color=c, label=f"train, seed {r['seed']}")
-        axes[1].plot(ep, [x["val_macro_f1"] for x in h], "--s", color=c, label=f"val, seed {r['seed']}")
-        axes[1].axvline(r["best_epoch"], color=c, alpha=0.3, lw=1)  # epoch kept by model selection
-    axes[0].set_title("Loss (cross-entropy, eval mode)")
-    axes[1].set_title("Macro-F1 (faint line = best epoch)")
-    for ax in axes:
-        ax.set_xlabel("Epoch")
-        ax.set_xticks(range(1, NUM_EPOCHS + 1))
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+    if RUN_LAYER_PROBE:
+        print("\n=== Layer probe (validation) ===")
+        probe = layer_probe(feats["train"], y_train, feats["val"], y_val, best_scaling)
+        probe.to_csv(out_dir / "layer_probe_val.csv", index=False)
+        plot_layer_probe(probe, out_dir / "layer_probe_val.png")
+        report["layer_probe_val"] = probe.to_dict(orient="records")
 
-
-def save_errors(df, y_pred, path):
-    """Misclassified examples for the error analysis section of the report."""
-    out = df.assign(true=df["label"].map(dict(enumerate(LABELS))),
-                    pred=pd.Series(y_pred).map(dict(enumerate(LABELS))))
-    out[out["label"] != y_pred][["true", "pred", "text"]].to_csv(path, index=False)
-
-
-def print_summary(summary, tfidf=None, split="val"):
-    """Console table: mean ± std over seeds for the encoder, single run for TF-IDF."""
-    print(f"\n=== Summary ({split}) ===")
-    header = f"{'model':<22}{'macro-F1':>16}{'accuracy':>16}" + "".join(f"{c:>10}" for c in LABELS)
-    print(header)
-    if tfidf is not None and split in tfidf:
-        m = tfidf[split]
-        print(f"{'TF-IDF + LogReg':<22}{m['macro_f1']:>16.4f}{m['accuracy']:>16.4f}"
-              + "".join(f"{m['per_class_f1'][c]:>10.3f}" for c in LABELS))
-    s = summary
-    print(f"{MODEL_NAME.split('/')[-1]:<22}"
-          f"{s['macro_f1']['mean']:>9.4f}±{s['macro_f1']['std']:.4f}"
-          f"{s['accuracy']['mean']:>9.4f}±{s['accuracy']['std']:.4f}"
-          + "".join(f"{s['per_class_f1'][c]['mean']:>10.3f}" for c in LABELS))
-
-
-# =============================================================================
-# 9. Main: run everything and save results
-# =============================================================================
-def main():
-    OUT_PATH.mkdir(parents=True, exist_ok=True)
-    device = get_device()
-    versions = library_versions()
-    print("Device:", device)
-    print("Versions:", versions)
-
-    # --- data ---
-    train_df, val_df, test_df = load_splits()
-    print(f"Sizes: train {len(train_df)}, val {len(val_df)}, test {len(test_df)}")
-
-    report = {"config": CONFIG, "versions": versions, "device": str(device),
-              "data_sizes": {"train": len(train_df), "val": len(val_df), "test": len(test_df)}}
-
-    # --- classical reference ---
-    if RUN_TFIDF_REFERENCE:
-        report["tfidf_reference"] = run_tfidf_reference(train_df, val_df, test_df)
-
-    # --- encoder baseline over several seeds ---
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    runs, val_preds, test_preds = [], [], []
-    for seed in SEEDS:
-        result, val_pred, test_pred = train_one_seed(seed, train_df, val_df, test_df, tokenizer, device)
-        runs.append(result)
-        val_preds.append(val_pred)
-        test_preds.append(test_pred)
-
-    report["encoder_runs"] = runs
-    report["encoder_summary_val"] = summarise_runs([r["val"] for r in runs])
+    # --- compute report ---
     report["compute"] = {
-        "n_parameters": runs[0]["n_parameters"],
-        "n_trainable_parameters": runs[0]["n_trainable_parameters"],
-        "train_time_s_per_seed": [r["train_time_s"] for r in runs],
-        "mean_train_time_s": float(np.mean([r["train_time_s"] for r in runs])),
+        "hardware": {"device": str(device), "processor": versions["processor"],
+                     "platform": versions["platform"]},
+        "encoder_parameters_frozen": int(n_encoder),
+        "trainable_parameters": n_trainable,
+        "trainable_parameters_formula": f"{lr.coef_.shape[1]}*{NUM_LABELS} + {NUM_LABELS}",
+        "feature_extraction": extract_stats,
+        "feature_extraction_time_s_total": round(sum(v["extract_time_s"] for v in extract_stats.values()), 1),
+        "peak_device_memory_mb": max((v["peak_memory_mb"] or 0) for v in extract_stats.values()) or None,
+        "lr_train_time_s_best_C": best_fit_time,
+        "lr_tuning_time_s_all_C": round(tuning_time, 1),
     }
-    if EVALUATE_ON_TEST:
-        report["encoder_summary_test"] = summarise_runs([r["test"] for r in runs])
 
-    # --- figures and error files (validation predictions pooled over seeds) ---
-    plot_confusion(np.tile(val_df["label"].values, len(SEEDS)), np.concatenate(val_preds),
-                   f"{MODEL_NAME} - validation (pooled over {len(SEEDS)} seeds)",
-                   OUT_PATH / "confusion_matrix_val.png")
-    save_errors(val_df, val_preds[0], OUT_PATH / f"errors_val_seed{SEEDS[0]}.csv")
-    if TRACK_OVERFITTING:
-        plot_learning_curves(runs, OUT_PATH / "learning_curves.png")
-    if EVALUATE_ON_TEST:
-        plot_confusion(np.tile(test_df["label"].values, len(SEEDS)), np.concatenate(test_preds),
-                       f"{MODEL_NAME} - test (pooled over {len(SEEDS)} seeds)",
-                       OUT_PATH / "confusion_matrix_test.png")
+    # --- save ---
+    with open(out_dir / "results.json", "w") as f:
+        json.dump(report, f, indent=2, default=str)
+    rows = []
+    if RUN_TFIDF_REFERENCE:
+        for s in ("val", "test"):
+            if s in report["tfidf_reference"]:
+                m = report["tfidf_reference"][s]
+                rows.append({"model": "TF-IDF + LR (C=1)", "split": s, "macro_f1": m["macro_f1"],
+                             "ci_low": report["tfidf_reference"][f"{s}_macro_f1_95ci"][0],
+                             "ci_high": report["tfidf_reference"][f"{s}_macro_f1_95ci"][1],
+                             "accuracy": m["accuracy"], **m["per_class_f1"]})
+    for s in ("val", "test"):
+        if s in report["baseline"]:
+            m = report["baseline"][s]["metrics"]
+            rows.append({"model": f"Frozen DistilBERT + mean + LR ({best_scaling}, C={best_C:g})", "split": s,
+                         "macro_f1": m["macro_f1"], "ci_low": m["macro_f1_95ci"][0],
+                         "ci_high": m["macro_f1_95ci"][1], "accuracy": m["accuracy"],
+                         **m["per_class_f1"]})
+    summary = pd.DataFrame(rows)
+    summary.to_csv(out_dir / "summary.csv", index=False)
 
-    # --- save and print ---
-    with open(OUT_PATH / "results.json", "w") as f:
-        json.dump(report, f, indent=2)
-    print_summary(report["encoder_summary_val"], report.get("tfidf_reference"), "val")
-    if EVALUATE_ON_TEST:
-        print_summary(report["encoder_summary_test"], report.get("tfidf_reference"), "test")
-    print(f"\nParameters: {report['compute']['n_parameters']:,} "
-          f"({report['compute']['n_trainable_parameters']:,} trainable)  |  "
-          f"mean training time per seed: {report['compute']['mean_train_time_s']:.0f}s on {device}")
-    print(f"Saved results to {OUT_PATH}")
+    # --- console summary ---
+    print("\n=== Summary ===")
+    with pd.option_context("display.width", 200, "display.precision", 4):
+        print(summary.to_string(index=False))
+    for s in [k for k in splits if k != "train"]:
+        print(f"\nLength buckets ({s}):")
+        print(pd.DataFrame(report["baseline"][s]["length_buckets"]).to_string(index=False))
+        neg = report["baseline"][s]["negation"]["with_apostrophe_free_contractions"]
+        print(f"Negation/contrast words: {neg['error_rate_pct']}% of {s} errors "
+              f"vs {neg['base_rate_pct']}% of all {s} texts")
+        st = report["baseline"][s].get("stats_tests")
+        if st:
+            lt = st["length_trend"]["log_length"]
+            print(f"Length trend: OR per log-token {lt['odds_ratio']:.3f} {lt['or_95ci']}, p={lt['p_value']:.2g}")
+            for k in ("negation_spec_words", "negation_with_apostrophe_free_contractions"):
+                t = st[k]
+                adj = t["logit_negation_plus_length"]["negation"]
+                print(f"{k}: error {t['error_rate_with_negation_pct']}% vs "
+                      f"{t['error_rate_without_negation_pct']}%  chi2 p={t['chi2_p_value']:.2g} | "
+                      f"length-adjusted OR {adj['odds_ratio']:.3f} {adj['or_95ci']}, p={adj['p_value']:.2g}")
+    print("\nPaired bootstrap (selected minus other, val macro-F1):")
+    for name, c in report["baseline"]["paired_comparisons_val"].items():
+        print(f"  vs {name:<24} diff {c['diff']:+.4f}  95% CI [{c['ci'][0]:+.4f}, {c['ci'][1]:+.4f}]  "
+              f"p(not better)={c['p_a_not_better']:.3f}")
+    if RUN_LAYER_PROBE:
+        print("\nLayer probe (val macro-F1):",
+              "  ".join(f"{r['name']}: {r['val_macro_f1']:.3f}" for r in report["layer_probe_val"]))
+    c = report["compute"]
+    print(f"\nCompute: {c['trainable_parameters']:,} trainable params ({c['trainable_parameters_formula']}), "
+          f"{c['encoder_parameters_frozen']:,} frozen encoder params | extraction "
+          f"{c['feature_extraction_time_s_total']}s, LR fit {c['lr_train_time_s_best_C']}s | "
+          f"peak memory {c['peak_device_memory_mb']} MB | {device} ({c['hardware']['processor']})")
+    print(f"Saved results to {out_dir}")
 
 
 if __name__ == "__main__":
