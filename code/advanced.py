@@ -43,6 +43,11 @@ ARCHS = {                             # name -> (pooling, layers)
     "A3": ("attn", "mix"),
 }
 LOSS_VARIANTS = {"A4": "weighted", "A5": "smooth", "A6": "weighted+smooth"}
+# Final-model rule: among A1-A6, take the best mean val macro-F1, then pick the SIMPLEST variant whose
+# paired-bootstrap difference to the best is not significant (95% CI includes 0); a one-standard-error
+# style parsimony tie-break. (The tie-break was added on 28 Nov 2026, after the one-shot test run; the
+# original rule was plain argmax, which chose A4. Both are reported.)
+COMPLEXITY = {"A1": 1, "A2": 1, "A3": 2, "A4": 3, "A5": 3, "A6": 4}   # number of refinements
 LONG_TWEET_TOKENS = 20                # heat-map examples are drawn from tweets longer than this
 N_HEATMAP_EXAMPLES = 4                # per group (correct / misclassified)
 EVALUATE_ON_TEST = True               # final one-shot evaluation (set 28 Nov 2026)
@@ -584,8 +589,16 @@ def analyse(results, best_arch, base, device, compute):
     pd.DataFrame([{"variant": k, **report["variants"][k]["recall"]} for k in results]).to_csv(
         OUT / "per_class_recall_val.csv", index=False)
 
-    # Final advanced model = best mean val macro-F1 among A1-A6
-    final = max([k for k in results if k != "B1"], key=lambda k: results[k]["mean"])
+    # Final advanced model: best mean val macro-F1 among A1-A6, then the simplest statistically tied one
+    cands = [k for k in results if k != "B1"]
+    best = max(cands, key=lambda k: results[k]["mean"])
+    ties = {}
+    for k in cands:
+        d = seed_avg_bootstrap(y, P[best], P[k]) if k != best else {"value": 0.0, "ci": [0.0, 0.0]}
+        ties[k] = {"diff_best_minus_k": d["value"], "ci": d["ci"], "tied": k == best or d["ci"][0] <= 0}
+    final = min([k for k in cands if ties[k]["tied"]], key=lambda k: (COMPLEXITY[k], -results[k]["mean"]))
+    report["final_selection"] = {"rule": "simplest variant statistically tied with the best (val, paired bootstrap)",
+                                 "best_by_mean": best, "final": final, "comparisons": ties}
     report["final_model"] = final
     common.plot_confusion(np.tile(y, len(P[final])), np.concatenate(P[final]),
                           f"{final} (val, pooled over {len(P[final])} seeds)", OUT / f"confusion_matrix_val_{final}.png")
@@ -594,7 +607,7 @@ def analyse(results, best_arch, base, device, compute):
     # Attention: heat maps + most attended tokens (best attention variant, first seed)
     attn_variants = [k for k in results if results[k]["runs"][0]["spec"]["pooling"] == "attn"]
     if attn_variants:
-        k = max(attn_variants, key=lambda a: results[a]["mean"])
+        k = final if final in attn_variants else max(attn_variants, key=lambda a: results[a]["mean"])
         spec = results[k]["runs"][0]["spec"]
         model = Head(spec["pooling"], spec["layer_ids"], base["mu"], base["sd"]).to(device)
         model.load_state_dict(torch.load(results[k]["runs"][0]["state_path"]))

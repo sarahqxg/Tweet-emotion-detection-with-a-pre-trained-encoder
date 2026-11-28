@@ -44,6 +44,14 @@
       "A5": "smooth",
       "A6": "weighted+smooth"
     },
+    "COMPLEXITY": {
+      "A1": 1,
+      "A2": 1,
+      "A3": 2,
+      "A4": 3,
+      "A5": 3,
+      "A6": 4
+    },
     "LONG_TWEET_TOKENS": 20,
     "N_HEATMAP_EXAMPLES": 4,
     "EVALUATE_ON_TEST": true,
@@ -1111,30 +1119,77 @@
       }
     }
   },
-  "final_model": "A4",
+  "final_selection": {
+    "rule": "simplest variant statistically tied with the best (val, paired bootstrap)",
+    "best_by_mean": "A4",
+    "final": "A3",
+    "comparisons": {
+      "A1": {
+        "diff_best_minus_k": 0.04059872842027357,
+        "ci": [
+          0.026939912642852507,
+          0.055881191127333585
+        ],
+        "tied": false
+      },
+      "A2": {
+        "diff_best_minus_k": 0.20513827250334415,
+        "ci": [
+          0.180042369549978,
+          0.230329641548025
+        ],
+        "tied": false
+      },
+      "A3": {
+        "diff_best_minus_k": 0.0006596143396325749,
+        "ci": [
+          -0.006885262254728719,
+          0.008453414574293475
+        ],
+        "tied": true
+      },
+      "A4": {
+        "diff_best_minus_k": 0.0,
+        "ci": [
+          0.0,
+          0.0
+        ],
+        "tied": true
+      },
+      "A5": {
+        "diff_best_minus_k": 0.0045215022799492965,
+        "ci": [
+          -0.003104309676933442,
+          0.013029090308106532
+        ],
+        "tied": true
+      }
+    }
+  },
+  "final_model": "A3",
   "attention": {
-    "variant": "A4",
+    "variant": "A3",
     "share_argmax_on_special_tokens": 0.002008032128514056,
     "top_tokens": {
-      "un": 30,
       "helpless": 17,
       "hated": 16,
+      "good": 15,
       "strange": 14,
-      "sweet": 14,
-      "good": 13,
-      "stressed": 13,
+      "sweet": 13,
       "agitated": 13,
+      "guilty": 12,
       "funny": 12,
       "amazing": 12,
-      "caring": 12,
+      "energetic": 12,
+      "stressed": 12,
       "generous": 12,
-      "accepted": 11,
-      "disgusted": 11,
-      "guilty": 11
+      "useless": 11,
+      "discouraged": 11,
+      "##sive": 11
     }
   },
   "compute": {
-    "train_session_time_s": 0.1,
+    "train_session_time_s": 0.0,
     "token_cache": {
       "train": {
         "extract_time_s": 18.5,
