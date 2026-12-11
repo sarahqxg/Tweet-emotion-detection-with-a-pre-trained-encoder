@@ -445,9 +445,10 @@ def build_data(device, need_tokens):
     if need_tokens or stats_f.exists():
         if not stats_f.exists():
             mu, sd = token_stats(tokens["train"][0])
-            np.savez(stats_f, mu=mu, sd=sd, key=str(bl.cache_key("train", train_df["text"].tolist(), "stats")))
+            np.savez(stats_f, mu=mu, sd=sd, key=bl.cache_key("train", train_df["text"].tolist(), "stats").name)
         st = np.load(stats_f)
-        assert str(st["key"]) == str(bl.cache_key("train", train_df["text"].tolist(), "stats")), \
+        # compare the file name only (it holds the hash): the stored key may be a path from another machine
+        assert Path(str(st["key"])).name == bl.cache_key("train", train_df["text"].tolist(), "stats").name, \
             "token stats are from a different training set; delete train_token_stats.npz"
         mu, sd = st["mu"], st["sd"]
     else:
